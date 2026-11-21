@@ -1,0 +1,11 @@
+{
+    "planner": {
+        "context_name": "Day Planner",
+        "menu_name": {
+            "appmenu.planner": {
+                "en": "Day Planner",
+                "en-tts": "Day Planner"
+            }
+        }
+    }
+}

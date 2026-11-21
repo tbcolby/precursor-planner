@@ -1,19 +1,20 @@
 # Day Planner — Build Notes
 
 ## Architecture
-- 7-state machine: DayView, TaskList, AddEvent, EditEvent, AddTask, ConfirmDel, MonthView
-- Events have date + optional time + priority
-- Tasks have done/not-done toggle + priority
-- Month view uses Sakamoto's day-of-week algorithm
+- `core/` (`planner-core`, no Xous deps, host-tested): `date` (civil-day
+  math, leap years, ISO weekday, month grid), `planner` (events with
+  optional time and repetition, tasks, record JSON, ordering), and the
+  screen state machine `Ui` returning `Effect`s.
+- `src/main.rs` routes GAM messages (template pattern); `src/app.rs` maps
+  keys, performs effects via `appkit::store::Store`, draws with
+  `appkit::screen::Screen`. Today's date from `llio::LocalTime`.
+- PDDB dict `planner.records`: one key per event (`e.<16 hex>`) and task
+  (`k.<16 hex>`), random from `appkit::rng::Trng::try_u32` (fail closed),
+  plus `view` (last date shown, written on background only if changed).
+  Delete removes the key. Reload on basis change.
 
-## Key Patterns
-**Date navigation** — left/right arrows move day-by-day, month view for jumping
-**Multi-field form** — EventField enum tracks which field is active
-**Event dots** — month view shows dots for days with events
-**Priority cycling** — Low → Normal → High → Low via P key
-**Sort orders** — Events by time, tasks by done-status then priority
-
-## Build
+## Test / gate
 ```bash
-cargo build -p planner --target riscv32imac-unknown-xous-elf
+cd core && cargo test
+cd ../xous-dev-toolkit && bin/integrate --xous-root <xous-core> --grade -v ../precursor-planner
 ```

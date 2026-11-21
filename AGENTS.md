@@ -1,23 +1,16 @@
-# Day Planner — Agent Evolution Report
+# Day Planner — agent notes
 
-## Agents Used
-1. **ideation.md** — Feature design, calendar UX decisions
-2. **architecture.md** — State machine design, date/time models
-3. **graphics.md** — Month grid layout, day view rendering, form fields
-4. **storage.md** — Multi-key PDDB pattern (events + tasks + ID counter)
-5. **build.md** — Standard Cargo.toml
-6. **review.md** — Standards compliance
+Rebuilt 2026-11-20 on `precursor-appkit` (strategy R from the portfolio
+remediation plan). Read `CLAUDE.md` for layout. Invariants with tests in
+`core/`:
 
-## New Patterns
-- **Calendar month grid**: Sakamoto's day-of-week algorithm for first-day positioning, 7-column grid with event dot indicators.
-- **Multi-field form**: EventField enum tracks active field (Title, Hour, Minute, Priority) with up/down navigation between fields and left/right for value adjustment.
-- **Date arithmetic**: prev_day/next_day with month/year rollover, days_in_month with leap year handling.
-- **Task sorting**: Incomplete before complete, then by priority (High first).
-
-## Metrics
-| Metric | Value |
-|--------|-------|
-| Source files | 5 |
-| Estimated LOC | ~1,800 |
-| States | 7 |
-| Toolkit agents used | 6 of 12 |
+- Date math is exact: leap years, month lengths, day/month stepping across
+  year ends, weekdays checked against known dates, every day 1970–2100
+  round-trips.
+- Repetition: monthly events on the 29th–31st skip short months; yearly
+  events on 29 February occur only in leap years.
+- Record keys are random and allocated only on save; `seq` is derived from
+  stored records. Failed saves roll back.
+- The task cursor follows a task when sorting moves it.
+- Every screen exits on Backspace or F4; month view Back never changes
+  the date.
