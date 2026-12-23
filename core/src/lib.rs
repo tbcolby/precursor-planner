@@ -5,9 +5,10 @@
 pub mod date;
 pub mod entropy;
 pub mod planner;
+pub mod quick;
 pub mod ui;
 
 pub use date::{Date, YearMonth};
 pub use entropy::{Entropy, EntropyError};
-pub use planner::{Event, Priority, Repeat, Task, Time};
+pub use planner::{Event, Priority, Repeat, Skips, Task, Time};
 pub use ui::{Effect, EventEntry, EventField, Hit, Input, Screen, TaskEntry, Ui, ViewState};

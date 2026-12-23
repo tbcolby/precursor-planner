@@ -7,7 +7,7 @@ fn ui() -> Ui { Ui::new(Some(d(2026, 11, 20))) }
 
 thread_local! {
     // One generator per test thread, so successive saves get distinct keys.
-    static RNG: std::cell::RefCell<XorShift> = std::cell::RefCell::new(XorShift(0x2545_f491));
+    static RNG: std::cell::RefCell<XorShift> = const { std::cell::RefCell::new(XorShift(0x2545_f491)) };
 }
 
 fn key(u: &mut Ui, i: Input) -> Effect { RNG.with(|r| u.on_key(i, &mut *r.borrow_mut())) }
@@ -666,8 +666,15 @@ fn random_keys() {
             }
             Effect::Persist(_) => u.on_persisted(Err("full")),
             Effect::Delete(k) if ok => {
+                saved.remove(&skips_key(&k));
                 saved.remove(&k);
                 u.on_deleted(&k);
+            }
+            Effect::DeleteAll(all) => {
+                for k in all.iter().take(if ok { all.len() } else { 1 }) {
+                    saved.remove(k);
+                    u.on_deleted(k);
+                }
             }
             Effect::Delete(_) => u.on_delete_failed("busy"),
             _ => {}
@@ -676,9 +683,160 @@ fn random_keys() {
         assert!(u.day_cursor == 0 || u.day_cursor < u.day_events().len());
         assert!(u.task_cursor == 0 || u.task_cursor < u.tasks.len());
         if i % 500 == 0 {
-            assert_eq!(u.events.len() + u.tasks.len(), saved.len());
+            assert_eq!(u.events.len() + u.tasks.len() + u.skips.len(), saved.len());
             assert!(saved.iter().all(|(k, v)| u.record_json(k).as_ref() == Some(v)));
         }
     }
     assert!(saved.len() > 20);
+}
+
+/// Add "band" on Mondays from 23 November 2026 and show the second one.
+fn band() -> (Ui, String) {
+    let mut u = ui();
+    key(&mut u, Input::Char('a'));
+    typ(&mut u, "band mon 19:00 weekly");
+    assert_eq!(u.understood().unwrap().title, "band");
+    let Effect::Persist(k) = key(&mut u, Input::F(1)) else { panic!() };
+    u.on_persisted(Ok(()));
+    assert_eq!((u.date, u.day_events().len()), (d(2026, 11, 23), 1));
+    let e = &u.events[0].event;
+    assert_eq!((e.title.as_str(), e.time, e.repeat), ("band", Time::new(19, 0), Repeat::Weekly));
+    for _ in 0..7 {
+        key(&mut u, Input::Right);
+    }
+    (u, k)
+}
+
+fn on(u: &Ui, days: &[u8]) -> Vec<usize> { days.iter().map(|&n| u.events_on(if n > 20 { d(2026, 11, n) } else { d(2026, 12, n) }).len()).collect() }
+
+#[test]
+fn one_time_can_be_taken_out_of_many() {
+    let (mut u, k) = band();
+    assert_eq!(on(&u, &[23, 30, 7, 14]), [1, 1, 1, 1]);
+    key(&mut u, Input::Char('d'));
+    let x = skips_key(&k);
+    assert_eq!(key(&mut u, Input::Char('j')), Effect::Persist(x.clone()));
+    let saved = u.record_json(&x).unwrap();
+    // A failed write puts the day back.
+    u.on_persisted(Err("full"));
+    assert_eq!((on(&u, &[23, 30, 7]), u.status.as_str()), (vec![1, 1, 1], "Not saved: full"));
+    key(&mut u, Input::Char('d'));
+    key(&mut u, Input::Char('j'));
+    u.on_persisted(Ok(()));
+    assert_eq!((on(&u, &[23, 30, 7]), u.screen), (vec![1, 0, 1], Screen::Day));
+    // The same after a restart; without the second record it is whole again.
+    let mut again = ui();
+    again.set_skips(vec![(k.clone(), Skips::from_json(&saved).ok())]);
+    again.set_records(u.events.clone(), vec![], 0);
+    assert_eq!(on(&again, &[23, 30, 7]), [1, 0, 1]);
+    // Search names a day on which it happens.
+    again.set_today(Some(d(2026, 11, 24)));
+    key(&mut again, Input::Char('s'));
+    assert_eq!(again.hits, [Hit::Event(k, d(2026, 12, 7))]);
+}
+
+#[test]
+fn a_repetition_can_end() {
+    let (mut u, k) = band();
+    key(&mut u, Input::Char('d'));
+    assert_eq!(key(&mut u, Input::Char('e')), Effect::Persist(skips_key(&k)));
+    u.on_persisted(Ok(()));
+    assert_eq!(on(&u, &[23, 30, 7, 14]), [1, 0, 0, 0]);
+    u.set_today(Some(d(2026, 12, 1)));
+    key(&mut u, Input::Char('s'));
+    assert!(u.hits.is_empty(), "nothing is coming: {:?}", u.hits);
+    key(&mut u, Input::F(4));
+    // Ending it on its first day leaves nothing, so it goes.
+    u.go_to(d(2026, 11, 23));
+    key(&mut u, Input::Char('d'));
+    assert_eq!(key(&mut u, Input::Char('e')), Effect::Delete(k.clone()));
+    u.on_deleted(&k);
+    assert!(u.events.is_empty() && u.skips.is_empty());
+}
+
+/// Moving the event to other days must not leave it hidden by the old ones.
+#[test]
+fn a_changed_event_forgets_what_was_taken_out() {
+    let (mut u, _) = band();
+    key(&mut u, Input::Char('d'));
+    key(&mut u, Input::Char('e'));
+    u.on_persisted(Ok(()));
+    u.go_to(d(2026, 11, 23));
+    keys(&mut u, &[Input::Enter, Input::Down, Input::Right, Input::F(1)]);
+    u.on_persisted(Ok(()));
+    assert_eq!(on(&u, &[23, 24, 30, 1, 8]), [0, 1, 0, 1, 1]);
+}
+
+fn keys(u: &mut Ui, all: &[Input]) {
+    for &i in all {
+        key(u, i);
+    }
+}
+
+#[test]
+fn skips_of_a_newer_version_are_left_alone() {
+    let (mut u, k) = band();
+    let newer = Skips::from_json(br#"{"version":2,"other":1}"#);
+    assert!(newer.is_err() && Skips::from_json(b"{\"version\":1").is_err() && Skips::from_json(b"").is_err());
+    u.set_skips(vec![(k, newer.ok())]);
+    key(&mut u, Input::Char('d'));
+    assert_eq!(key(&mut u, Input::Char('j')), Effect::None);
+    assert_eq!(on(&u, &[23, 30]), [1, 1]);
+}
+
+#[test]
+fn what_was_understood_shows_and_can_be_changed() {
+    let mut u = ui();
+    key(&mut u, Input::Char('a'));
+    typ(&mut u, "trip 3 dec");
+    assert_eq!(u.understood().unwrap().date, Some(d(2026, 12, 3)));
+    key(&mut u, Input::Enter);
+    let f = &u.event_form;
+    assert_eq!((f.title.as_str(), f.date, f.all_day, f.field), ("trip", d(2026, 12, 3), true, EventField::Date));
+    key(&mut u, Input::Right);
+    key(&mut u, Input::F(1));
+    u.on_persisted(Ok(()));
+    assert_eq!(u.date, d(2026, 12, 4));
+    // An old title is never read that way.
+    key(&mut u, Input::Enter);
+    typ(&mut u, " fri");
+    assert!(u.understood().is_none());
+    key(&mut u, Input::F(1));
+    assert_eq!(u.events[0].event.title, "trip fri");
+}
+
+#[test]
+fn finished_tasks_can_be_cleared() {
+    let mut u = ui();
+    key(&mut u, Input::Char('t'));
+    key(&mut u, Input::Char('c'));
+    assert_eq!(u.screen, Screen::Tasks);
+    let keys: Vec<String> = ["a", "b", "c"].iter().map(|t| add_task(&mut u, t)).collect();
+    for k in &keys[..2] {
+        u.sort_tasks_following(k);
+        key(&mut u, Input::Enter);
+        u.on_persisted(Ok(()));
+    }
+    key(&mut u, Input::Char('c'));
+    key(&mut u, Input::Char('n'));
+    assert_eq!((u.tasks.len(), u.screen), (3, Screen::Tasks));
+    key(&mut u, Input::Char('c'));
+    assert_eq!(key(&mut u, Input::Char('y')), Effect::DeleteAll(keys[..2].to_vec()));
+    for k in &keys[..2] {
+        u.on_deleted(k);
+    }
+    assert_eq!((task_titles(&u), u.screen), (vec!["c"], Screen::Tasks));
+}
+
+#[test]
+fn the_next_thing_today() {
+    let mut u = ui();
+    for t in ["b 13:15", "a 9:00", "all today", "c 13:15 tomorrow"] {
+        key(&mut u, Input::Char('a'));
+        typ(&mut u, t);
+        key(&mut u, Input::F(1));
+        u.on_persisted(Ok(()));
+    }
+    let next = |m| u.next_up(m).map(|(i, w)| (u.events[i].event.title.as_str(), w));
+    assert_eq!((next(0), next(540), next(541), next(800)), (Some(("a", 540)), Some(("a", 0)), Some(("b", 254)), None));
 }

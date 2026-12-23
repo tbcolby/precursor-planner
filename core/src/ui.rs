@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::date::{weekday_name, Date};
 use crate::entropy::Entropy;
 use crate::planner::{
-    event_order, new_key, task_order, Event, Priority, Repeat, Task, Time, EVENT_PREFIX, MAX_TITLE, RECORD_VERSION,
-    TASK_PREFIX,
+    event_of_skips, event_order, is_skips_key, new_key, skips_key, task_order, Event, Priority, Repeat, Skips, Task, Time,
+    EVENT_PREFIX, MAX_TITLE, RECORD_VERSION, TASK_PREFIX,
 };
+use crate::quick::{self, Quick};
 
 /// Date shown when the clock isn't set and no date was saved.
 pub const FALLBACK_DATE: Date = Date { year: 2026, month: 1, day: 1 };
@@ -70,6 +71,8 @@ pub enum Effect {
     Persist(String),
     /// Delete this PDDB key, then call `on_deleted` / `on_delete_failed`.
     Delete(String),
+    /// Delete all of these, reporting each like `Delete`.
+    DeleteAll(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +190,8 @@ pub struct TaskForm {
 enum Record {
     Event(EventEntry),
     Task(TaskEntry),
+    /// What was skipped of the event with this key before.
+    Skips(String, Option<Skips>),
 }
 
 struct Pending {
@@ -217,6 +222,11 @@ pub struct Ui {
     /// Stored records that couldn't be read (left untouched).
     pub unreadable: usize,
     delete_target: Option<String>,
+    /// Asked whether all finished tasks go.
+    pub clearing: bool,
+    /// Days taken out of repeating events, by event key. `None` if a newer
+    /// version wrote them: those are left alone.
+    skips: Vec<(String, Option<Skips>)>,
     confirm_from: Screen,
     saved_view: Option<Date>,
     pending: Option<Pending>,
@@ -247,6 +257,8 @@ impl Ui {
             status: String::new(),
             unreadable: 0,
             delete_target: None,
+            clearing: false,
+            skips: Vec::new(),
             confirm_from: Screen::Day,
             saved_view: None,
             pending: None,
@@ -297,6 +309,7 @@ impl Ui {
         self.unreadable = unreadable;
         self.pending = None;
         self.delete_target = None;
+        self.clearing = false;
         if matches!(self.screen, Screen::EventForm | Screen::TaskForm | Screen::ConfirmDelete) {
             self.event_form = EventForm::new(self.date);
             self.task_form = TaskForm::default();
@@ -306,6 +319,43 @@ impl Ui {
             self.search();
         }
         self.clamp_cursors();
+    }
+
+    /// What the store holds of days taken out of events (`None` = unreadable).
+    /// Call it before [`set_records`](Self::set_records).
+    pub fn set_skips(&mut self, skips: Vec<(String, Option<Skips>)>) { self.skips = skips; }
+
+    fn skips_of(&self, e: &EventEntry) -> Option<&Skips> {
+        self.skips.iter().find(|s| s.0 == e.key).and_then(|s| s.1.as_ref()).filter(|s| s.belongs_to(&e.event))
+    }
+
+    /// Does it happen on `day`, with the days taken out?
+    fn occurs(&self, e: &EventEntry, day: Date) -> bool { e.event.occurs_on(day) && !self.skips_of(e).is_some_and(|s| s.has(day)) }
+
+    /// The next time it happens from `from` on, or its first date if it is over.
+    fn next_from(&self, e: &EventEntry, from: Date) -> Date {
+        let Some(s) = self.skips_of(e) else { return e.event.next_from(from) };
+        let mut d = e.event.next_from(from);
+        // At most every skipped day is in the way.
+        for _ in 0..=s.days.len() {
+            if d < from || s.until.is_some_and(|u| d > u) {
+                return e.event.date.min(from.add_days(-1));
+            }
+            if !s.has(d) {
+                return d;
+            }
+            d = e.event.next_from(d.add_days(1));
+        }
+        d
+    }
+
+    /// The next event of today at `minute` of the day or later, and the minutes until then.
+    pub fn next_up(&self, minute: u16) -> Option<(usize, u16)> {
+        let at = |t: Time| t.hour as u16 * 60 + t.minute as u16;
+        self.events_on(self.today?)
+            .into_iter()
+            .filter_map(|i| Some((i, at(self.events[i].event.time?).checked_sub(minute)?)))
+            .min_by_key(|x| x.1)
     }
 
     /// Events and tasks with every word of the query, soonest first, then
@@ -322,7 +372,7 @@ impl Ui {
             .iter()
             .filter(|e| found(&e.event.title))
             .map(|e| {
-                let d = e.event.next_from(from);
+                let d = self.next_from(e, from);
                 let over = d < from;
                 (over, if over { -d.to_days() } else { d.to_days() }, e, d)
             })
@@ -403,7 +453,7 @@ impl Ui {
 
     /// Indices into `events` occurring on `day`, in day order.
     pub fn events_on(&self, day: Date) -> Vec<usize> {
-        let mut v: Vec<usize> = (0..self.events.len()).filter(|&i| self.events[i].event.occurs_on(day)).collect();
+        let mut v: Vec<usize> = (0..self.events.len()).filter(|&i| self.occurs(&self.events[i], day)).collect();
         v.sort_by(|&a, &b| event_order(&self.events[a].event, &self.events[b].event));
         v
     }
@@ -435,6 +485,10 @@ impl Ui {
 
     /// JSON for the record with this key.
     pub fn record_json(&self, key: &str) -> Option<Vec<u8>> {
+        if is_skips_key(key) {
+            let event = event_of_skips(key);
+            return self.skips.iter().find(|s| s.0 == event)?.1.as_ref().map(Skips::to_json);
+        }
         if let Some(e) = self.events.iter().find(|e| e.key == key) {
             return Some(e.event.to_json());
         }
@@ -659,6 +713,15 @@ impl Ui {
                 }
             }
             Input::Char('s') | Input::Char('S') | Input::Char('/') => self.open_search(),
+            Input::Char('c') | Input::Char('C') => {
+                if self.done_task_count() > 0 {
+                    self.clearing = true;
+                    self.confirm_from = Screen::Tasks;
+                    self.screen = Screen::ConfirmDelete;
+                } else {
+                    self.status = "Nothing is finished yet".into();
+                }
+            }
             // Give a task a time: an event with its title, ready to save.
             Input::Char('t') | Input::Char('T') => {
                 if let Some(t) = self.selected_task() {
@@ -679,8 +742,50 @@ impl Ui {
         Effect::None
     }
 
+    pub fn done_task_count(&self) -> usize { self.tasks.len() - self.open_task_count() }
+
+    /// Take the day shown, or that and all after it, out of a repeating event.
+    fn take_out(&mut self, all_after: bool) -> Effect {
+        let key = self.delete_target.take();
+        self.screen = self.confirm_from;
+        let Some(e) = self.events.iter().find(|e| Some(&e.key) == key.as_ref()) else { return Effect::None };
+        if all_after && self.date <= e.event.date {
+            return Effect::Delete(e.key.clone()); // nothing would be left
+        }
+        let key = e.key.clone();
+        let old = self.skips.iter().position(|s| s.0 == key).map(|i| self.skips.remove(i).1);
+        if old == Some(None) {
+            self.skips.push((key, None));
+            self.status = "Its changes come from a newer version. Left alone.".into();
+            return Effect::None;
+        }
+        let old = old.flatten();
+        let mut new = old.clone().filter(|s| s.belongs_to(&e.event)).unwrap_or_else(|| Skips::of(&e.event));
+        if all_after {
+            new.until = Some(self.date.add_days(-1));
+            self.status = "It ends the time before this".into();
+        } else {
+            new.add(self.date);
+            self.status = "Not on this day. The others stay.".into();
+        }
+        self.skips.push((key.clone(), Some(new)));
+        self.clamp_cursors();
+        let effect = Effect::Persist(skips_key(&key));
+        self.pending = Some(Pending { created: None, old: Some(Record::Skips(key, old)), reopen: None });
+        effect
+    }
+
     fn key_confirm(&mut self, input: Input) -> Effect {
+        if core::mem::take(&mut self.clearing) {
+            self.screen = self.confirm_from;
+            if matches!(input, Input::Char('y' | 'Y')) {
+                return Effect::DeleteAll(self.tasks.iter().filter(|t| t.task.done).map(|t| t.key.clone()).collect());
+            }
+            return Effect::None;
+        }
         match input {
+            Input::Char('j' | 'J') if self.delete_is_repeating() => self.take_out(false),
+            Input::Char('e' | 'E') if self.delete_is_repeating() => self.take_out(true),
             Input::Char('y') | Input::Char('Y') => match self.delete_target.clone() {
                 Some(k) if self.record_json(&k).is_some() => Effect::Delete(k),
                 _ => {
@@ -699,10 +804,32 @@ impl Ui {
 
     fn cancel_event_form(&mut self) { self.screen = Screen::Day; }
 
+    /// What the title of a new event says about its day and time.
+    pub fn understood(&self) -> Option<Quick> {
+        let f = &self.event_form;
+        if f.editing.is_some() || f.field != EventField::Title {
+            return None;
+        }
+        Some(quick::parse(&f.title, self.today.unwrap_or(f.date))).filter(Quick::is_more)
+    }
+
+    /// Move it from the title into the fields.
+    fn take_understood(&mut self) {
+        let Some(q) = self.understood() else { return };
+        let f = &mut self.event_form;
+        f.title = q.title;
+        f.date = q.date.unwrap_or(f.date);
+        f.repeat = q.repeat.unwrap_or(f.repeat);
+        // A day without a time is the whole day.
+        f.all_day = q.time.is_none();
+        f.time = q.time.unwrap_or(f.time);
+    }
+
     /// What the keys do on the selected field of the event form.
     pub fn field_hint(&self) -> &'static str {
         match self.event_form.field {
-            EventField::Title => "Type a title",
+            EventField::Title if self.event_form.editing.is_some() => "Type a title",
+            EventField::Title => "A day and time at the end work too: fri 14:30",
             EventField::Date => "←→ a day   [ ] a month",
             EventField::Hour => "←→ or type the hour",
             EventField::Minute => "←→ five minutes, or type them",
@@ -712,6 +839,9 @@ impl Ui {
     }
 
     fn key_event_form<E: Entropy + ?Sized>(&mut self, input: Input, entropy: &mut E) -> Effect {
+        if matches!(input, Input::F(1) | Input::Down | Input::Enter) {
+            self.take_understood();
+        }
         let f = &mut self.event_form;
         match input {
             Input::F(4) => self.cancel_event_form(),
@@ -808,7 +938,7 @@ impl Ui {
                 (key.clone(), Pending { created: Some(key), old: None, reopen: Some(Screen::EventForm) })
             }
         };
-        let occurs_here = self.events.iter().any(|e| e.key == key && e.event.occurs_on(self.date));
+        let occurs_here = self.events.iter().any(|e| e.key == key && self.occurs(e, self.date));
         if !occurs_here {
             self.go_to(f.date);
         }
@@ -910,6 +1040,10 @@ impl Ui {
                 }
                 self.sort_tasks_following(&key);
             }
+            Some(Record::Skips(key, old)) => {
+                self.skips.retain(|s| s.0 != key);
+                self.skips.extend(old.map(|s| (key, Some(s))));
+            }
             None => {}
         }
         if let Some(s) = p.reopen {
@@ -924,6 +1058,7 @@ impl Ui {
     pub fn on_deleted(&mut self, key: &str) {
         self.events.retain(|e| e.key != key);
         self.tasks.retain(|t| t.key != key);
+        self.skips.retain(|s| s.0 != key);
         self.delete_target = None;
         self.screen = self.confirm_from;
         self.status = "Deleted".into();

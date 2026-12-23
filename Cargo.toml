@@ -1,6 +1,6 @@
 [package]
 name = "planner"
-version = "0.2.0"
+version = "0.4.0"
 authors = ["Tyler Colby"]
 edition = "2021"
 description = "Day Planner for Precursor: events (one-off or repeating) and tasks, one PDDB record each"

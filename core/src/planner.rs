@@ -12,6 +12,8 @@ use crate::entropy::{Entropy, EntropyError};
 pub const RECORD_VERSION: u32 = 1;
 pub const EVENT_PREFIX: &str = "e.";
 pub const TASK_PREFIX: &str = "k.";
+/// Days on which a repeating event doesn't happen; same digits as the event's key.
+pub const SKIPS_PREFIX: &str = "x.";
 pub const MAX_TITLE: usize = 40;
 
 /// Time of day, 24-hour.
@@ -190,6 +192,52 @@ impl Task {
     fn valid(&self) -> bool { !self.title.trim().is_empty() && self.title.chars().count() <= MAX_TITLE }
 }
 
+/// What was taken out of a repeating event. Kept beside the event, so that
+/// versions before 0.4 still read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skips {
+    pub version: u32,
+    /// The start and rhythm these days belong to. If the event is given
+    /// others, the days mean nothing any more.
+    pub date: Date,
+    pub repeat: Repeat,
+    pub days: Vec<Date>,
+    /// The last day it can happen.
+    pub until: Option<Date>,
+}
+
+/// Skipped days kept for one event.
+const MAX_SKIPS: usize = 400;
+
+impl Skips {
+    pub fn of(e: &Event) -> Self { Skips { version: RECORD_VERSION, date: e.date, repeat: e.repeat, days: Vec::new(), until: None } }
+
+    pub fn belongs_to(&self, e: &Event) -> bool { e.repeat != Repeat::Never && self.date == e.date && self.repeat == e.repeat }
+
+    pub fn has(&self, day: Date) -> bool { self.until.is_some_and(|u| day > u) || self.days.contains(&day) }
+
+    pub fn add(&mut self, day: Date) {
+        if !self.days.contains(&day) {
+            self.days.push(day);
+            let extra = self.days.len().saturating_sub(MAX_SKIPS);
+            self.days.drain(..extra);
+        }
+    }
+
+    pub fn to_json(&self) -> Vec<u8> { serde_json::to_vec(self).expect("skips serialize") }
+
+    pub fn from_json(bytes: &[u8]) -> Result<Self, RecordError> {
+        decode(bytes, |s: &Skips| s.date.is_valid() && s.days.iter().chain(&s.until).all(Date::is_valid))
+    }
+}
+
+/// The key of an event's [`Skips`], and back.
+pub fn skips_key(event: &str) -> String { event.replacen(EVENT_PREFIX, SKIPS_PREFIX, 1) }
+
+pub fn event_of_skips(key: &str) -> String { key.replacen(SKIPS_PREFIX, EVENT_PREFIX, 1) }
+
+pub fn is_skips_key(name: &str) -> bool { is_key(name, SKIPS_PREFIX) }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordError {
     Parse,
@@ -359,7 +407,7 @@ mod tests {
     #[test]
     fn task_ordering() {
         let t = |seq, done, priority| Task { version: 1, seq, title: "t".into(), done, priority };
-        let mut v = vec![t(1, true, Priority::High), t(2, false, Priority::Low), t(3, false, Priority::High), t(4, false, Priority::Low)];
+        let mut v = [t(1, true, Priority::High), t(2, false, Priority::Low), t(3, false, Priority::High), t(4, false, Priority::Low)];
         v.sort_by(task_order);
         let seqs: Vec<u64> = v.iter().map(|t| t.seq).collect();
         assert_eq!(seqs, vec![3, 2, 4, 1]);
