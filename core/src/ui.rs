@@ -4,7 +4,8 @@
 //!
 //! Every screen leaves on Backspace or F4 (the menu key `∴` never reaches
 //! apps). On text fields Backspace deletes a character and cancels only once
-//! the field is empty; F4 always cancels.
+//! the field is empty; F4 cancels, asking for a second press if something was
+//! typed or changed.
 
 use serde::{Deserialize, Serialize};
 
@@ -204,6 +205,9 @@ pub struct Ui {
     confirm_from: Screen,
     saved_view: Option<Date>,
     pending: Option<Pending>,
+    /// F4 was pressed on a form with changes; a second F4 throws them away.
+    discard_armed: bool,
+    form_changed: bool,
 }
 
 impl Ui {
@@ -226,14 +230,19 @@ impl Ui {
             confirm_from: Screen::Day,
             saved_view: None,
             pending: None,
+            discard_armed: false,
+            form_changed: false,
         }
     }
 
     /// Update today's date (start and foreground). If the clock just became
-    /// available, jump to today.
+    /// available, jump to today; if today was on show and the day has
+    /// changed, follow it.
     pub fn set_today(&mut self, today: Option<Date>) {
-        if let (None, Some(d)) = (self.today, today) {
-            self.go_to(d);
+        if let Some(d) = today.filter(|_| self.today != today) {
+            if self.today.is_none() || (self.today == Some(self.date) && self.screen == Screen::Day) {
+                self.go_to(d);
+            }
         }
         self.today = today;
     }
@@ -340,10 +349,29 @@ impl Ui {
         if self.pending.is_some() {
             return Effect::None; // waiting for the app to report a storage result
         }
-        let typing = matches!(self.screen, Screen::EventForm | Screen::TaskForm) && matches!(input, Input::Char(_));
-        if !typing {
+        let form = matches!(self.screen, Screen::EventForm | Screen::TaskForm);
+        if form && input == Input::F(4) && self.form_changed && !self.discard_armed {
+            self.discard_armed = true;
+            self.status = "Not saved yet. F4 again throws it away.".into();
+            return Effect::None;
+        }
+        self.discard_armed = false;
+        if !form {
+            self.form_changed = false;
+        }
+        if !(form && matches!(input, Input::Char(_))) {
             self.status.clear();
         }
+        let before = (self.event_form.clone(), self.task_form.clone());
+        let effect = self.route(input, entropy);
+        if form {
+            let field = self.event_form.field;
+            self.form_changed |= self.task_form != before.1 || self.event_form != EventForm { field, ..before.0 };
+        }
+        effect
+    }
+
+    fn route<E: Entropy + ?Sized>(&mut self, input: Input, entropy: &mut E) -> Effect {
         match self.screen {
             Screen::Day => self.key_day(input),
             Screen::Month => self.key_month(input),
@@ -499,6 +527,18 @@ impl Ui {
 
     fn cancel_event_form(&mut self) { self.screen = Screen::Day; }
 
+    /// What the keys do on the selected field of the event form.
+    pub fn field_hint(&self) -> &'static str {
+        match self.event_form.field {
+            EventField::Title => "Type a title",
+            EventField::Date => "←→ a day   [ ] a month",
+            EventField::Hour => "←→ or type the hour",
+            EventField::Minute => "←→ five minutes, or type them",
+            EventField::AllDay | EventField::Priority | EventField::Repeat => "←→ change",
+            EventField::Save => "Enter saves",
+        }
+    }
+
     fn key_event_form<E: Entropy + ?Sized>(&mut self, input: Input, entropy: &mut E) -> Effect {
         let f = &mut self.event_form;
         match input {
@@ -510,7 +550,9 @@ impl Ui {
                 EventField::Title if !f.title.is_empty() => {
                     f.title.pop();
                 }
-                _ => self.cancel_event_form(),
+                EventField::Title => self.cancel_event_form(),
+                // Anywhere else it steps back, so a stray press loses nothing.
+                _ => f.step_field(-1),
             },
             Input::Left | Input::Right => {
                 let d = if input == Input::Left { -1 } else { 1 };
@@ -535,6 +577,14 @@ impl Ui {
                 if f.field == EventField::Title && !c.is_control() && f.title.chars().count() < MAX_TITLE {
                     f.title.push(c);
                 }
+                let digit = c.to_digit(10).map(|d| d as u8);
+                match (f.field, digit, c) {
+                    (EventField::Hour, Some(d), _) => f.time = f.time.type_hour(d),
+                    (EventField::Minute, Some(d), _) => f.time = f.time.type_minute(d),
+                    (EventField::Date, _, '[') => f.date = f.date.add_months(-1),
+                    (EventField::Date, _, ']') => f.date = f.date.add_months(1),
+                    _ => {}
+                }
             }
             Input::F(_) => {}
         }
@@ -542,7 +592,8 @@ impl Ui {
     }
 
     fn save_event<E: Entropy + ?Sized>(&mut self, entropy: &mut E) -> Effect {
-        let f = self.event_form.clone();
+        let mut f = self.event_form.clone();
+        f.title = f.title.trim().to_string();
         if f.title.trim().is_empty() {
             self.status = "Title required".into();
             self.event_form.field = EventField::Title;
@@ -616,7 +667,8 @@ impl Ui {
     }
 
     fn save_task<E: Entropy + ?Sized>(&mut self, entropy: &mut E) -> Effect {
-        let f = self.task_form.clone();
+        let mut f = self.task_form.clone();
+        f.title = f.title.trim().to_string();
         if f.title.trim().is_empty() {
             self.status = "Title required".into();
             return Effect::None;
@@ -692,7 +744,8 @@ impl Ui {
             self.screen = s;
         }
         self.clamp_cursors();
-        self.status = format!("Save failed: {why}");
+        self.form_changed = p.reopen.is_some();
+        self.status = format!("Not saved: {why}");
     }
 
     /// The PDDB key is gone: drop the record.

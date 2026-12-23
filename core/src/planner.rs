@@ -29,6 +29,18 @@ impl Time {
     /// Step the hour, wrapping 23 <-> 0.
     pub fn add_hours(self, d: i32) -> Self { Self { hour: (self.hour as i32 + d).rem_euclid(24) as u8, ..self } }
 
+    /// Type a digit into the hour: `1` then `4` gives 14.
+    pub fn type_hour(self, digit: u8) -> Self {
+        let n = self.hour * 10 + digit;
+        Self { hour: if n < 24 { n } else { digit }, ..self }
+    }
+
+    /// Type a digit into the minute: `4` then `7` gives 47.
+    pub fn type_minute(self, digit: u8) -> Self {
+        let n = self.minute as u16 * 10 + digit as u16;
+        Self { minute: if n < 60 { n as u8 } else { digit }, ..self }
+    }
+
     /// Step the minute by `step`, wrapping within the hour, and snapping to
     /// a multiple of `step`.
     pub fn add_minutes(self, d: i32, step: u8) -> Self {
@@ -56,14 +68,6 @@ impl Priority {
             Priority::Low => "Low",
             Priority::Normal => "Normal",
             Priority::High => "High",
-        }
-    }
-
-    pub fn marker(self) -> &'static str {
-        match self {
-            Priority::Low => " ",
-            Priority::Normal => "*",
-            Priority::High => "!",
         }
     }
 

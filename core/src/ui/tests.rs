@@ -79,8 +79,77 @@ fn f4_cancels_event_form_with_text_on_any_field() {
     typ(&mut u, "Dentist");
     key(&mut u, Input::Down);
     key(&mut u, Input::F(4));
+    assert_eq!((u.screen, u.event_form.title.as_str()), (Screen::EventForm, "Dentist"), "asks first");
+    assert!(u.status.contains("F4 again"));
+    key(&mut u, Input::Right); // changed my mind
+    key(&mut u, Input::F(4));
+    assert_eq!(u.screen, Screen::EventForm);
+    key(&mut u, Input::F(4));
     assert_eq!(u.screen, Screen::Day);
     assert!(u.events.is_empty());
+    // Nothing changed: nothing to ask.
+    add_event(&mut u, "Lunch");
+    key(&mut u, Input::Enter);
+    key(&mut u, Input::Down);
+    key(&mut u, Input::F(4));
+    assert_eq!(u.screen, Screen::Day);
+    // Tasks too.
+    key(&mut u, Input::Char('t'));
+    key(&mut u, Input::Char('a'));
+    typ(&mut u, "x");
+    key(&mut u, Input::F(4));
+    assert_eq!(u.screen, Screen::TaskForm);
+    key(&mut u, Input::F(4));
+    assert_eq!(u.screen, Screen::Tasks);
+}
+
+#[test]
+fn backspace_outside_the_title_loses_nothing() {
+    let mut u = ui();
+    key(&mut u, Input::Char('a'));
+    typ(&mut u, "Dentist");
+    key(&mut u, Input::Down);
+    key(&mut u, Input::Down);
+    key(&mut u, Input::Backspace);
+    assert_eq!((u.screen, u.event_form.field), (Screen::EventForm, EventField::Date));
+    assert_eq!(u.event_form.title, "Dentist");
+}
+
+#[test]
+fn times_can_be_typed_and_dates_moved_by_month() {
+    let mut u = ui();
+    key(&mut u, Input::Char('a'));
+    typ(&mut u, " Train ");
+    key(&mut u, Input::Down);
+    typ(&mut u, "]]");
+    key(&mut u, Input::Down);
+    key(&mut u, Input::Down);
+    typ(&mut u, "17");
+    key(&mut u, Input::Down);
+    typ(&mut u, "09");
+    typ(&mut u, "42");
+    let Effect::Persist(_) = key(&mut u, Input::F(1)) else { panic!() };
+    u.on_persisted(Ok(()));
+    let e = &u.events[0].event;
+    assert_eq!((e.time, e.date, e.title.as_str()), (Time::new(17, 42), d(2027, 1, 20), "Train"));
+    for h in 0..24u8 {
+        let t = Time { hour: 9, minute: 0 }.type_hour(h / 10).type_hour(h % 10);
+        assert_eq!(t.hour, h);
+    }
+    for m in 0..60u8 {
+        let t = Time { hour: 9, minute: 55 }.type_minute(m / 10).type_minute(m % 10);
+        assert_eq!(t.minute, m);
+    }
+}
+
+#[test]
+fn today_moves_on_overnight() {
+    let mut u = ui();
+    u.set_today(Some(d(2026, 11, 21)));
+    assert_eq!(u.date, d(2026, 11, 21));
+    key(&mut u, Input::Right); // looking at another day: stay there
+    u.set_today(Some(d(2026, 11, 25)));
+    assert_eq!(u.date, d(2026, 11, 22));
 }
 
 /// Audit regression: arrows were Apple PUA codes, so hour, minute and
@@ -185,7 +254,7 @@ fn new_event_failure_removes_it() {
     key(&mut u, Input::F(1));
     u.on_persisted(Err("full"));
     assert!(u.events.is_empty());
-    assert_eq!(u.status, "Save failed: full");
+    assert_eq!(u.status, "Not saved: full");
 }
 
 #[test]

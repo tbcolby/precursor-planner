@@ -4,9 +4,9 @@ A day planner for the [Precursor](https://precursor.dev): events by day (timed o
 
 ## Features
 
-- **Day view**: the selected day's events, all-day first, then by time. Opens on today's date from the device clock.
-- **Month view**: calendar grid (Monday first) with dots for days that have events. The selected day is framed; the real today is underlined.
-- **Events** with title, date, time (5-minute steps) or all-day, priority (Low, Normal `*`, High `!`), and repetition: never, daily, weekly, monthly, yearly. Repeating events show `↻`. A monthly event on the 29th–31st skips months without that day; a yearly event on 29 February occurs only in leap years.
+- **Day view**: the selected day's events, all-day first, then by time, with the open tasks under them where there is room. Opens on today's date from the device clock.
+- **Month view**: calendar grid (Monday first) with a mark for each event (up to five) and the chosen day's events listed below. The selected day is framed; the real today is underlined.
+- **Events** with title, date, time or all-day, priority (Low, Normal, High `!`), and repetition: never, daily, weekly, monthly, yearly. Repeating events say so (`· weekly`). A monthly event on the 29th–31st skips months without that day; a yearly event on 29 February occurs only in leap years.
 - **Tasks** with done/open and priority. Open tasks first, then High → Low, then oldest first; the cursor stays on a task when it moves.
 - Edit in place, delete with confirmation.
 
@@ -36,14 +36,15 @@ A day planner for the [Precursor](https://precursor.dev): events by day (timed o
 | | Backspace / F4 | Back to the day view |
 | Event form | ↑ ↓ | Move between fields (hour/minute skipped when all-day) |
 | | ← → | Change date (a day), all-day, hour, minute (5 min), priority, repeat |
+| | digits, [ ] | Type the hour or minute; move the date by a month |
 | | Enter | Toggle / cycle the field, or next field; on [Save], save |
 | | type | Title (up to 40 characters) |
 | | F1 | Save |
-| | Backspace | Delete a character; on an empty title or another field, cancel |
-| | F4 | Cancel |
+| | Backspace | Delete a character; on an empty title, cancel; on another field, back one field |
+| | F4 | Cancel; asks for a second F4 if anything was changed |
 | Task form | type, Enter or F1 | Title, save |
 | | Backspace | Delete a character; on an empty title, cancel |
-| | F4 | Cancel |
+| | F4 | Cancel; asks for a second F4 if anything was changed |
 | Delete | Y | Delete; any other key cancels, back where you were |
 
 The menu key `∴` opens the system menu; the app never sees it.
@@ -59,7 +60,7 @@ PDDB dictionary `planner.records`:
 Behaviour:
 
 - Key names come from the TRNG; if it fails, nothing is saved ("TRNG error: not saved"). `seq` orders ties and is derived from the stored records, so there is no separate counter to fall out of step.
-- Each change writes only the affected record (delete, recreate, sync). A failed write is rolled back on screen and the form reopens with your input.
+- Each change writes only the affected record (delete, recreate, sync). A failed write puts the old record back, is rolled back on screen and the form reopens with your input.
 - New records go to the most recently unlocked basis, shown on the forms ("Saves to basis"); edits rewrite a record in its own basis.
 - When a basis is locked or unlocked everything is reloaded, so records from a locked basis leave memory and the screen, and any form in progress is discarded.
 - A record that can't be parsed, fails validation, or was written by a newer version is counted as unreadable (shown on screen) and left untouched.
