@@ -49,6 +49,8 @@ fn to_input(key: Key) -> Input {
 }
 
 pub struct App {
+    /// The records couldn't be listed, which is not the same as there being none.
+    unlisted: bool,
     canvas: Canvas,
     store: Store,
     trng: Trng,
@@ -105,6 +107,7 @@ impl App {
         let mut clock = llio::LocalTime::new();
         let today = clock.get_local_time_ms().map(Date::from_epoch_ms);
         let mut app = Self {
+            unlisted: false,
             canvas,
             store,
             trng,
@@ -141,6 +144,7 @@ impl App {
     /// (Re)load every record. Runs at start and whenever a basis is locked or
     /// unlocked, so data from a locked basis leaves memory and the screen.
     pub fn reload(&mut self) {
+        self.unlisted = false;
         let mut events = Vec::new();
         let mut tasks = Vec::new();
         let mut skips = Vec::new();
@@ -158,6 +162,10 @@ impl App {
                         Err(e) => {
                             log::warn!("couldn't read {}: {:?}", name, e.kind());
                             unreadable += 1;
+                            if skip {
+                                // Known to be there, so that it isn't written over.
+                                skips.push((event_of_skips(&name), None));
+                            }
                             continue;
                         }
                     };
@@ -180,7 +188,7 @@ impl App {
             }
             Err(e) => {
                 log::error!("couldn't list records: {:?}", e.kind());
-                self.ui.status = "Couldn't read the planner".into();
+                self.unlisted = true;
             }
         }
         self.ui.set_skips(skips);
@@ -238,6 +246,9 @@ impl App {
             p.run();
         }
         self.canvas.refresh_size();
+        if self.unlisted {
+            self.reload();
+        }
         self.draw();
     }
 
@@ -260,8 +271,9 @@ impl App {
     fn footer_and_status(&self, hint: &str) -> isize {
         let mut bottom = self.canvas.footer(hint);
         let h = self.canvas.line_height(GlyphStyle::Small);
-        if !self.ui.status.is_empty() {
-            self.canvas.text(bottom - h, GlyphStyle::Small, &self.ui.status);
+        let status = if self.unlisted && self.ui.status.is_empty() { "Couldn't read what is saved. It was left alone." } else { &self.ui.status };
+        if !status.is_empty() {
+            self.canvas.text(bottom - h, GlyphStyle::Small, status);
             bottom -= h;
         }
         if self.ui.unreadable > 0 {
@@ -438,7 +450,7 @@ impl App {
         open.truncate(room);
         let list_bottom = if open.is_empty() { bottom } else { used };
         if labels.is_empty() {
-            let text = if self.ui.today == Some(self.ui.date) { "Nothing planned today. A adds something." } else { "Nothing planned. A adds something, N goes to today." };
+            let text = if self.unlisted { "Couldn't read your planner just now." } else if self.ui.today == Some(self.ui.date) { "Nothing planned today. A adds something." } else { "Nothing planned. A adds something, N goes to today." };
             self.canvas.text(top + 4, GlyphStyle::Regular, text);
         } else {
             self.day_list.selected = self.ui.day_cursor;
@@ -604,7 +616,7 @@ impl App {
         let top = self.canvas.header(&format!("Tasks ({} open)", self.ui.open_task_count()));
         let mut bottom = self.footer_and_status("Enter done · A add · E edit · T give it a time · F1 help");
         if self.ui.tasks.is_empty() {
-            self.canvas.text(top + 6, GlyphStyle::Regular, "Nothing to do. A adds something.");
+            self.canvas.text(top + 6, GlyphStyle::Regular, if self.unlisted { "Couldn't read your tasks just now." } else { "Nothing to do. A adds something." });
             return;
         }
         let labels: Vec<String> = self.ui.tasks.iter().map(|t| Self::task_label(&t.task)).collect();
