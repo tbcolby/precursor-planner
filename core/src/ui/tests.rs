@@ -505,3 +505,180 @@ fn stuck_trng_never_overwrites_a_record() {
     assert_eq!(u.status, "TRNG error: not saved");
     assert_eq!(u.tasks.len(), 1);
 }
+
+fn event(date: Date, title: &str, repeat: Repeat) -> Event {
+    Event { version: 1, seq: 1, date, time: None, title: title.into(), priority: Priority::Normal, repeat }
+}
+
+/// Against `occurs_on`, a day at a time, over month ends and leap days.
+#[test]
+fn next_time_matches_a_day_by_day_scan() {
+    for start in [d(2024, 2, 29), d(2026, 1, 31), d(2026, 12, 30), d(2026, 11, 20)] {
+        for repeat in [Repeat::Daily, Repeat::Weekly, Repeat::Monthly, Repeat::Yearly] {
+            let e = event(start, "x", repeat);
+            for n in (0..1600).step_by(7) {
+                let from = start.add_days(n - 40);
+                let slow = (0..3000).map(|i| from.add_days(i)).find(|&x| e.occurs_on(x)).unwrap();
+                assert_eq!(e.next_from(from), slow, "{start} {repeat:?} from {from}");
+            }
+        }
+    }
+    // 2100 is not a leap year.
+    assert_eq!(event(d(2024, 2, 29), "x", Repeat::Yearly).next_from(d(2096, 3, 1)), d(2104, 2, 29));
+    assert_eq!(event(d(2026, 1, 1), "x", Repeat::Never).next_from(d(2027, 1, 1)), d(2026, 1, 1));
+}
+
+#[test]
+fn search_finds_events_and_tasks() {
+    let mut u = ui(); // today is 20 November 2026
+    let e = |k: &str, e: Event| EventEntry { key: k.into(), event: e };
+    u.set_records(
+        vec![
+            e("old", event(d(2026, 11, 2), "Dentist", Repeat::Never)),
+            e("new", event(d(2026, 12, 2), "Dentist again", Repeat::Never)),
+            e("tea", event(d(2026, 11, 2), "Tea with a dentist", Repeat::Weekly)),
+        ],
+        vec![],
+        0,
+    );
+    key(&mut u, Input::Char('t'));
+    add_task(&mut u, "Ring the DENTIST");
+    key(&mut u, Input::Char('s'));
+    assert_eq!(u.hits.len(), 2, "nothing typed: what is coming");
+    typ(&mut u, "dent");
+    let days: Vec<Option<Date>> = u.hits.iter().map(|h| if let Hit::Event(_, x) = h { Some(*x) } else { None }).collect();
+    assert_eq!(days, [Some(d(2026, 11, 23)), Some(d(2026, 12, 2)), Some(d(2026, 11, 2)), None]);
+    key(&mut u, Input::Down);
+    key(&mut u, Input::Enter);
+    assert_eq!((u.screen, u.date), (Screen::Day, d(2026, 12, 2)));
+    key(&mut u, Input::Char('/'));
+    typ(&mut u, "ring");
+    key(&mut u, Input::Enter);
+    assert_eq!(u.screen, Screen::Tasks);
+    key(&mut u, Input::Char('s'));
+    typ(&mut u, "zz");
+    key(&mut u, Input::Enter);
+    assert_eq!(u.screen, Screen::Search, "nothing found, nothing to open");
+    for _ in 0..3 {
+        key(&mut u, Input::Backspace);
+    }
+    assert_eq!(u.screen, Screen::Tasks, "back where it was opened");
+}
+
+#[test]
+fn week_view_moves_and_opens() {
+    let mut u = ui(); // a Friday
+    key(&mut u, Input::Char('w'));
+    assert_eq!((u.screen, u.week_start()), (Screen::Week, d(2026, 11, 16)));
+    key(&mut u, Input::Down);
+    key(&mut u, Input::Down);
+    assert_eq!(u.week_start(), d(2026, 11, 16));
+    key(&mut u, Input::Down);
+    assert_eq!(u.week_start(), d(2026, 11, 23));
+    for _ in 0..6 {
+        key(&mut u, Input::Right);
+    }
+    assert_eq!(u.month_cursor, d(2027, 1, 4));
+    key(&mut u, Input::Char('a'));
+    assert_eq!((u.screen, u.event_form.date), (Screen::EventForm, d(2027, 1, 4)));
+    key(&mut u, Input::F(4));
+    assert_eq!((u.screen, u.date), (Screen::Day, d(2027, 1, 4)));
+    key(&mut u, Input::Char('w'));
+    key(&mut u, Input::Char('n'));
+    key(&mut u, Input::Enter);
+    assert_eq!((u.screen, u.date), (Screen::Day, d(2026, 11, 20)));
+    key(&mut u, Input::F(1));
+    assert_eq!(u.screen, Screen::Help);
+    key(&mut u, Input::Backspace);
+    assert_eq!(u.screen, Screen::Day);
+}
+
+#[test]
+fn putting_off_and_planning_a_task() {
+    let mut u = ui();
+    let k = add_event(&mut u, "Paint");
+    assert_eq!(key(&mut u, Input::Char('p')), Effect::Persist(k.clone()));
+    assert!(u.day_events().is_empty());
+    u.on_persisted(Err("full"));
+    assert_eq!(u.day_events().len(), 1, "back again when it can't be saved");
+    key(&mut u, Input::Char('p'));
+    u.on_persisted(Ok(()));
+    assert_eq!(u.events[0].event.date, d(2026, 11, 21));
+    u.events[0].event.repeat = Repeat::Daily;
+    key(&mut u, Input::Right);
+    assert_eq!(key(&mut u, Input::Char('p')), Effect::None);
+    key(&mut u, Input::Char('t'));
+    add_task(&mut u, "Hang it");
+    key(&mut u, Input::Char('t'));
+    assert_eq!((u.screen, u.event_form.title.as_str()), (Screen::EventForm, "Hang it"));
+    let Effect::Persist(_) = key(&mut u, Input::F(1)) else { panic!() };
+    u.on_persisted(Ok(()));
+    assert_eq!((u.events.len(), u.tasks.len()), (2, 1));
+}
+
+#[test]
+fn damaged_records_never_panic() {
+    let whole = event(d(2028, 2, 29), "é\"}{", Repeat::Yearly).to_json();
+    let mut tail = whole.clone();
+    tail.extend_from_slice(b":2}}");
+    assert!(Event::from_json(&tail).is_ok(), "stale bytes after a record are ignored");
+    for i in 0..whole.len() {
+        assert!(Event::from_json(&whole[..i]).is_err());
+        for bad in 0..=255 {
+            let mut b = whole.clone();
+            b[i] = bad;
+            if let Ok(e) = Event::from_json(&b) {
+                assert!(e.date.is_valid() && e.occurs_on(e.date));
+                e.next_from(d(9999, 12, 31));
+            }
+        }
+    }
+}
+
+/// Random keys with writes that fail now and then: no panic, the cursors
+/// stay on something, and nothing half-saved stays in memory.
+#[test]
+fn random_keys() {
+    let mut u = ui();
+    let mut saved: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    let mut s = 7u32;
+    let mut r = |n: u32| {
+        s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (s >> 8) % n
+    };
+    let letters: Vec<char> = "aedtmnwps/y[]x 19".chars().collect();
+    for i in 0..60_000 {
+        let k = match r(12) {
+            0 => Input::Up,
+            1 => Input::Down,
+            2 => Input::Left,
+            3 => Input::Right,
+            4 | 5 => Input::Enter,
+            6 => Input::Backspace,
+            7 => Input::F(1 + r(4) as u8),
+            _ => Input::Char(letters[r(letters.len() as u32) as usize]),
+        };
+        let ok = r(4) > 0;
+        match key(&mut u, k) {
+            Effect::Persist(k) if ok => {
+                saved.insert(k.clone(), u.record_json(&k).unwrap());
+                u.on_persisted(Ok(()));
+            }
+            Effect::Persist(_) => u.on_persisted(Err("full")),
+            Effect::Delete(k) if ok => {
+                saved.remove(&k);
+                u.on_deleted(&k);
+            }
+            Effect::Delete(_) => u.on_delete_failed("busy"),
+            _ => {}
+        }
+        assert!(u.date.is_valid() && u.month_cursor.is_valid());
+        assert!(u.day_cursor == 0 || u.day_cursor < u.day_events().len());
+        assert!(u.task_cursor == 0 || u.task_cursor < u.tasks.len());
+        if i % 500 == 0 {
+            assert_eq!(u.events.len() + u.tasks.len(), saved.len());
+            assert!(saved.iter().all(|(k, v)| u.record_json(k).as_ref() == Some(v)));
+        }
+    }
+    assert!(saved.len() > 20);
+}

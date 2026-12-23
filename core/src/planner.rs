@@ -145,6 +145,30 @@ impl Event {
         }
     }
 
+    /// The first time it happens on `from` or later. A one-off that is over
+    /// gives its own date.
+    pub fn next_from(&self, from: Date) -> Date {
+        if from <= self.date {
+            return self.date;
+        }
+        match self.repeat {
+            Repeat::Never => self.date,
+            Repeat::Daily => from,
+            Repeat::Weekly => from.add_days((self.date.to_days() - from.to_days()).rem_euclid(7)),
+            // At most every other month has no 31st; 29 February can be
+            // eight years away.
+            Repeat::Monthly => (0..4)
+                .map(|m| Date { day: 1, ..from }.add_months(m))
+                .filter_map(|m| Date::new(m.year, m.month, self.date.day))
+                .find(|&d| d >= from)
+                .unwrap_or(self.date),
+            Repeat::Yearly => (0..=8)
+                .filter_map(|y| Date::new(from.year + y, self.date.month, self.date.day))
+                .find(|&d| d >= from)
+                .unwrap_or(self.date),
+        }
+    }
+
     fn valid(&self) -> bool {
         self.date.is_valid()
             && self.time.is_none_or(|t| t.is_valid())
@@ -178,12 +202,20 @@ struct VersionOnly {
     version: u32,
 }
 
+/// The record at the start, whatever stale bytes follow it.
+fn first<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, RecordError> {
+    match serde_json::Deserializer::from_slice(bytes).into_iter::<T>().next() {
+        Some(Ok(t)) => Ok(t),
+        _ => Err(RecordError::Parse),
+    }
+}
+
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8], valid: impl Fn(&T) -> bool) -> Result<T, RecordError> {
-    let v: VersionOnly = serde_json::from_slice(bytes).map_err(|_| RecordError::Parse)?;
+    let v: VersionOnly = first(bytes)?;
     if v.version > RECORD_VERSION {
         return Err(RecordError::NewerVersion(v.version));
     }
-    let t: T = serde_json::from_slice(bytes).map_err(|_| RecordError::Parse)?;
+    let t: T = first(bytes)?;
     if valid(&t) {
         Ok(t)
     } else {

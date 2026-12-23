@@ -8,7 +8,7 @@ use planner_core::date::{month_grid, month_name, weekday_name, WEEKDAYS};
 use planner_core::planner::{is_event_key, is_task_key, Priority, Repeat};
 use planner_core::ui::EVENT_FIELDS;
 use planner_core::{
-    Date, Effect, Entropy, EntropyError, Event, EventEntry, EventField, Input, Screen, Task, TaskEntry, Ui, ViewState,
+    Date, Effect, Entropy, EntropyError, Event, EventEntry, EventField, Hit, Input, Screen, Task, TaskEntry, Ui, ViewState,
 };
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
@@ -56,7 +56,29 @@ pub struct App {
     day_list: ListState,
     task_list: ListState,
     visible_rows: usize,
+    search_list: ListState,
+    search_rows: usize,
 }
+
+const HELP: &str = "The day
+←→ another day, N today
+A add, Enter edit, D delete
+P put a one-off event off to the next day
+W the week, M the month, T tasks
+S search, or see all that is coming
+
+Week and month
+Arrows move, Enter opens the day
+A adds something on it
+[ ] another month
+
+Tasks
+Enter done or not, P priority
+A add, E edit, D delete
+T give it a time: an event with its name
+
+Backspace or F4 goes back.
+On a form, F1 saves.";
 
 /// `Store::write_bytes` deletes the old record first, so a write that fails
 /// (a full store) would lose it. Put the old one back if that happens.
@@ -93,6 +115,8 @@ impl App {
             day_list: ListState::default(),
             task_list: ListState::default(),
             visible_rows: 1,
+            search_list: ListState::default(),
+            search_rows: 1,
         };
         app.reload();
         app
@@ -219,6 +243,9 @@ impl App {
             Screen::EventForm => self.draw_event_form(),
             Screen::TaskForm => self.draw_task_form(),
             Screen::ConfirmDelete => self.draw_confirm(),
+            Screen::Week => self.draw_week(),
+            Screen::Search => self.draw_search(),
+            Screen::Help => self.draw_help(),
         }
         self.canvas.flush();
     }
@@ -246,7 +273,7 @@ impl App {
 
     /// The whole of a selected line that may be cut off in the list.
     fn full_text(&self, bottom: isize, label: &str) -> isize {
-        if label.chars().count() <= 34 {
+        if label.chars().count() <= 38 {
             return bottom;
         }
         let h = self.canvas.line_height(GlyphStyle::Small);
@@ -256,7 +283,7 @@ impl App {
 
     fn draw_day(&mut self) {
         let top = self.canvas.header(&self.day_title(self.ui.date)) + 2;
-        let mut bottom = self.footer_and_status("←→ day · A add · Enter edit · M month · T tasks");
+        let mut bottom = self.footer_and_status("←→ day · A add · W week · M month · T tasks · F1 help");
         let labels: Vec<String> =
             self.ui.day_events().iter().map(|&i| Self::event_label(&self.ui.events[i].event)).collect();
         if let Some(l) = labels.get(self.ui.day_cursor) {
@@ -298,7 +325,7 @@ impl App {
         let cur = self.ui.month_cursor;
         let ym = cur.year_month();
         let top = self.canvas.header(&format!("{ym}"));
-        let bottom = self.footer_and_status("arrows move · [ ] month · Enter open · N today · F4 back");
+        let bottom = self.footer_and_status("arrows · [ ] month · Enter open · A add · W week · N today");
         let c = &self.canvas;
         let (small, reg) = (c.line_height(GlyphStyle::Small), c.line_height(GlyphStyle::Regular));
         let cell_w = (c.size().x - 2 * MARGIN) / 7;
@@ -347,9 +374,83 @@ impl App {
         }
     }
 
+    fn draw_week(&self) {
+        let c = &self.canvas;
+        let start = self.ui.week_start();
+        let end = start.add_days(6);
+        let top = c.header(&format!("{} {} to {} {} {}", start.day, month_name(start.month), end.day, month_name(end.month), end.year));
+        let bottom = self.footer_and_status("↑↓ day · ←→ week · Enter open · A add · F4 back");
+        let (w, small, reg) = (c.size().x, c.line_height(GlyphStyle::Small), c.line_height(GlyphStyle::Regular));
+        let h = (bottom - top) / 7;
+        let room = ((h - 6) / small).max(1) as usize;
+        for n in 0..7 {
+            let day = start.add_days(n as i64);
+            let y = top + n * h;
+            c.text_in(Point::new(MARGIN + 6, y + 4), Point::new(78, y + 4 + reg), GlyphStyle::Bold, &format!("{} {}", weekday_name(day), day.day));
+            if self.ui.today == Some(day) {
+                c.text_in(Point::new(MARGIN + 6, y + 6 + reg), Point::new(66, y + 6 + reg + small), GlyphStyle::Small, "today");
+            }
+            let events = self.ui.events_on(day);
+            for (row, &i) in events.iter().enumerate().take(room) {
+                let last = row + 1 == room && events.len() > room;
+                let text = if last { format!("and {} more", events.len() - row) } else { Self::event_label(&self.ui.events[i].event) };
+                let y = y + 5 + row as isize * small;
+                c.text_in(Point::new(82, y), Point::new(w - MARGIN - 4, y + small), GlyphStyle::Small, &text);
+            }
+            if n > 0 {
+                c.line(Point::new(MARGIN, y), Point::new(w - MARGIN, y));
+            }
+        }
+        let n = self.ui.month_cursor.weekday() as isize;
+        c.frame(Point::new(2, top + n * h + 1), Point::new(w - 3, top + (n + 1) * h - 1), 2);
+    }
+
+    fn draw_search(&mut self) {
+        let mut y = self.canvas.header("Search");
+        let bottom = self.footer_and_status("Type to find · ↑↓ choose · Enter open · F4 back");
+        let (w, reg) = (self.canvas.size().x, self.canvas.line_height(GlyphStyle::Regular));
+        self.canvas.text_in(Point::new(MARGIN + 6, y + 5), Point::new(w - MARGIN - 6, y + 5 + reg), GlyphStyle::Regular, &typing(&self.ui.query, 34));
+        self.canvas.frame(Point::new(MARGIN, y), Point::new(w - MARGIN, y + reg + 9), 1);
+        y += reg + 14;
+        let none = self.ui.query.trim().is_empty();
+        let text = match (none, self.ui.hits.len()) {
+            (true, 0) => "Nothing coming up".to_string(),
+            (true, _) => "Coming up".to_string(),
+            (_, 0) => "Nothing found".to_string(),
+            (_, n) => format!("{n} found"),
+        };
+        y += self.canvas.text(y, GlyphStyle::Bold, &text) + 4;
+        let year = self.ui.today.unwrap_or(self.ui.date).year;
+        let labels: Vec<String> = self
+            .ui
+            .hits
+            .iter()
+            .map(|h| match h {
+                Hit::Event(k, d) => {
+                    let title = self.ui.events.iter().find(|e| &e.key == k).map_or("", |e| e.event.title.as_str());
+                    let when = format!("{} {} {}", weekday_name(*d), d.day, month_name(d.month).chars().take(3).collect::<String>());
+                    if d.year == year { format!("{when}  {title}") } else { format!("{when} {}  {title}", d.year) }
+                }
+                Hit::Task(k) => self.ui.tasks.iter().find(|t| &t.key == k).map_or(String::new(), |t| Self::task_label(&t.task)),
+            })
+            .collect();
+        if labels.is_empty() {
+            return;
+        }
+        self.search_list.selected = self.ui.hit_cursor;
+        self.search_list.clamp(labels.len(), self.search_rows);
+        self.search_rows = self.canvas.list(y, bottom, &labels, &self.search_list).max(1);
+    }
+
+    fn draw_help(&self) {
+        let top = self.canvas.header("Help");
+        let bottom = self.footer_and_status("Any key: close");
+        self.canvas.para(top, bottom, GlyphStyle::Regular, HELP);
+    }
+
     fn draw_tasks(&mut self) {
         let top = self.canvas.header(&format!("Tasks ({} open)", self.ui.open_task_count()));
-        let mut bottom = self.footer_and_status("Enter done · P priority · A add · E edit · D delete");
+        let mut bottom = self.footer_and_status("Enter done · A add · E edit · T give it a time · F1 help");
         if self.ui.tasks.is_empty() {
             self.canvas.text(top + 6, GlyphStyle::Regular, "Nothing to do. A adds something.");
             return;

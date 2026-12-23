@@ -10,4 +10,4 @@ pub mod ui;
 pub use date::{Date, YearMonth};
 pub use entropy::{Entropy, EntropyError};
 pub use planner::{Event, Priority, Repeat, Task, Time};
-pub use ui::{Effect, EventEntry, EventField, Input, Screen, TaskEntry, Ui, ViewState};
+pub use ui::{Effect, EventEntry, EventField, Hit, Input, Screen, TaskEntry, Ui, ViewState};

@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::date::Date;
+use crate::date::{weekday_name, Date};
 use crate::entropy::Entropy;
 use crate::planner::{
     event_order, new_key, task_order, Event, Priority, Repeat, Task, Time, EVENT_PREFIX, MAX_TITLE, RECORD_VERSION,
@@ -45,7 +45,22 @@ pub enum Screen {
     EventForm,
     TaskForm,
     ConfirmDelete,
+    Week,
+    /// Search as you type; with nothing typed, all that is coming.
+    Search,
+    Help,
 }
+
+/// Something a search found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hit {
+    /// An event and the day it next happens (or happened).
+    Event(String, Date),
+    Task(String),
+}
+
+/// Longest search text.
+const MAX_QUERY: usize = 30;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -208,6 +223,11 @@ pub struct Ui {
     /// F4 was pressed on a form with changes; a second F4 throws them away.
     discard_armed: bool,
     form_changed: bool,
+    pub query: String,
+    pub hits: Vec<Hit>,
+    pub hit_cursor: usize,
+    /// Where Search and Help go back to.
+    back_to: Screen,
 }
 
 impl Ui {
@@ -232,6 +252,10 @@ impl Ui {
             pending: None,
             discard_armed: false,
             form_changed: false,
+            query: String::new(),
+            hits: Vec::new(),
+            hit_cursor: 0,
+            back_to: Screen::Day,
         }
     }
 
@@ -278,7 +302,103 @@ impl Ui {
             self.task_form = TaskForm::default();
             self.screen = Screen::Day;
         }
+        if self.screen == Screen::Search {
+            self.search();
+        }
         self.clamp_cursors();
+    }
+
+    /// Events and tasks with every word of the query, soonest first, then
+    /// what is over, then tasks.
+    fn search(&mut self) {
+        let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
+        let found = |title: &str| {
+            let title = title.to_lowercase();
+            words.iter().all(|w| title.contains(w.as_str()))
+        };
+        let from = self.today.unwrap_or(self.date);
+        let mut events: Vec<(bool, i64, &EventEntry, Date)> = self
+            .events
+            .iter()
+            .filter(|e| found(&e.event.title))
+            .map(|e| {
+                let d = e.event.next_from(from);
+                let over = d < from;
+                (over, if over { -d.to_days() } else { d.to_days() }, e, d)
+            })
+            .filter(|h| !(h.0 && words.is_empty()))
+            .collect();
+        events.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| event_order(&a.2.event, &b.2.event)));
+        let mut hits: Vec<Hit> = events.iter().map(|h| Hit::Event(h.2.key.clone(), h.3)).collect();
+        if !words.is_empty() {
+            hits.extend(self.tasks.iter().filter(|t| found(&t.task.title)).map(|t| Hit::Task(t.key.clone())));
+        }
+        self.hits = hits;
+        self.hit_cursor = self.hit_cursor.min(self.hits.len().saturating_sub(1));
+    }
+
+    fn open_search(&mut self) {
+        self.back_to = self.screen;
+        self.query.clear();
+        self.hit_cursor = 0;
+        self.screen = Screen::Search;
+        self.search();
+    }
+
+    fn key_search(&mut self, input: Input) -> Effect {
+        match input {
+            Input::F(4) => self.screen = self.back_to,
+            Input::Up => self.hit_cursor = self.hit_cursor.saturating_sub(1),
+            Input::Down => self.hit_cursor = (self.hit_cursor + 1).min(self.hits.len().saturating_sub(1)),
+            Input::Enter => match self.hits.get(self.hit_cursor).cloned() {
+                Some(Hit::Event(key, day)) => {
+                    self.go_to(day);
+                    self.day_cursor = self.day_events().iter().position(|&i| self.events[i].key == key).unwrap_or(0);
+                    self.screen = Screen::Day;
+                }
+                Some(Hit::Task(key)) => {
+                    self.task_cursor = self.tasks.iter().position(|t| t.key == key).unwrap_or(0);
+                    self.screen = Screen::Tasks;
+                }
+                None => {}
+            },
+            Input::Backspace => {
+                if self.query.pop().is_none() {
+                    self.screen = self.back_to;
+                } else {
+                    self.hit_cursor = 0;
+                    self.search();
+                }
+            }
+            Input::Char(c) if !c.is_control() && self.query.chars().count() < MAX_QUERY => {
+                self.query.push(c);
+                self.hit_cursor = 0;
+                self.search();
+            }
+            _ => {}
+        }
+        Effect::None
+    }
+
+    /// Put a one-off event off by a day.
+    fn put_off(&mut self) -> Effect {
+        let Some(old) = self.selected_event().cloned() else { return Effect::None };
+        if old.event.repeat != Repeat::Never {
+            self.status = "It repeats: Enter changes its date".into();
+            return Effect::None;
+        }
+        let day = old.event.date.add_days(1);
+        if day == old.event.date {
+            return Effect::None; // the last day there is
+        }
+        let key = old.key.clone();
+        if let Some(e) = self.events.iter_mut().find(|e| e.key == key) {
+            e.event.date = day;
+        }
+        self.clamp_cursors();
+        self.status = format!("Put off to {} {}", weekday_name(day), day.day);
+        self.pending = Some(Pending { created: None, old: Some(Record::Event(old)), reopen: None });
+        Effect::Persist(key)
     }
 
     /// Indices into `events` occurring on `day`, in day order.
@@ -356,6 +476,11 @@ impl Ui {
             return Effect::None;
         }
         self.discard_armed = false;
+        if !form && input == Input::F(1) && !matches!(self.screen, Screen::Help | Screen::ConfirmDelete | Screen::Search) {
+            self.back_to = self.screen;
+            self.screen = Screen::Help;
+            return Effect::None;
+        }
         if !form {
             self.form_changed = false;
         }
@@ -379,6 +504,12 @@ impl Ui {
             Screen::EventForm => self.key_event_form(input, entropy),
             Screen::TaskForm => self.key_task_form(input, entropy),
             Screen::ConfirmDelete => self.key_confirm(input),
+            Screen::Week => self.key_week(input),
+            Screen::Search => self.key_search(input),
+            Screen::Help => {
+                self.screen = self.back_to;
+                Effect::None
+            }
         }
     }
 
@@ -434,13 +565,45 @@ impl Ui {
                 self.screen = Screen::Month;
             }
             Input::Char('n') | Input::Char('N') => self.jump_today(),
+            Input::Char('w') | Input::Char('W') => {
+                self.month_cursor = self.date;
+                self.screen = Screen::Week;
+            }
+            Input::Char('p') | Input::Char('P') => return self.put_off(),
+            Input::Char('s') | Input::Char('S') | Input::Char('/') => self.open_search(),
             _ => {}
+        }
+        Effect::None
+    }
+
+    /// Add an event on the day chosen in the week or month.
+    fn add_on_cursor(&mut self) {
+        self.go_to(self.month_cursor);
+        self.event_form = EventForm::new(self.date);
+        self.screen = Screen::EventForm;
+    }
+
+    /// The Monday of the week shown.
+    pub fn week_start(&self) -> Date { self.month_cursor.add_days(-(self.month_cursor.weekday() as i64)) }
+
+    fn key_week(&mut self, input: Input) -> Effect {
+        match input {
+            Input::Up => self.month_cursor = self.month_cursor.add_days(-1),
+            Input::Down => self.month_cursor = self.month_cursor.add_days(1),
+            Input::Left => self.month_cursor = self.month_cursor.add_days(-7),
+            Input::Right => self.month_cursor = self.month_cursor.add_days(7),
+            Input::Char('m') | Input::Char('M') => self.screen = Screen::Month,
+            // The rest is the same as in the month.
+            _ => return self.key_month(input),
         }
         Effect::None
     }
 
     fn key_month(&mut self, input: Input) -> Effect {
         match input {
+            Input::Char('w') | Input::Char('W') => self.screen = Screen::Week,
+            Input::Char('a') | Input::Char('A') => self.add_on_cursor(),
+            Input::Char('s') | Input::Char('S') | Input::Char('/') => self.open_search(),
             // Back leaves the shown day unchanged.
             i if i.is_back() => self.screen = Screen::Day,
             Input::Left => self.month_cursor = self.month_cursor.add_days(-1),
@@ -493,6 +656,15 @@ impl Ui {
                 if let Some(t) = self.selected_task() {
                     self.task_form = TaskForm { editing: Some(t.key.clone()), title: t.task.title.clone() };
                     self.screen = Screen::TaskForm;
+                }
+            }
+            Input::Char('s') | Input::Char('S') | Input::Char('/') => self.open_search(),
+            // Give a task a time: an event with its title, ready to save.
+            Input::Char('t') | Input::Char('T') => {
+                if let Some(t) = self.selected_task() {
+                    let (title, priority) = (t.task.title.clone(), t.task.priority);
+                    self.event_form = EventForm { title, priority, field: EventField::Date, ..EventForm::new(self.date) };
+                    self.screen = Screen::EventForm;
                 }
             }
             Input::Char('d') | Input::Char('D') => {
